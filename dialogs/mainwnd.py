@@ -8,6 +8,7 @@ from PyQt5.QtCore import QTimer, Qt, QThread, pyqtSignal
 import serial.tools.list_ports
 from widgets.combobox import BaudrateComboBox, ConverterComboBox, DataBitsComboBox, ParityComboBox, StopBitsComboBox
 from widgets.actuator_status_widget import ActuatorStatusWidget
+from widgets.analog_actuator_widget import AnalogActuatorWidget
 from common.const import WITHOUT_SERIAL, CONFIG_FILE
 from common.utils.modbus_logger import modbus_notifier
 from widgets.lineedit import HexAddressInput
@@ -38,6 +39,7 @@ class MainWindow(QMainWindow):
         self.selected_port = None
         self.ca_cert_pem = None  # 用于存储加载的 CA 证书内容
         self.mqtt = MqttClient()
+        self.is_mqtt_connected = False
         
         self.current_cfg = []
         self.freq_seconds = 300
@@ -743,15 +745,13 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Warning", "No available serial port!")
             return
         
-        if self.client and self.client.connected:
-            # 先停止扫描线程，避免 worker 继续使用已经关闭的 serial client
-            self.stop_modbus_scan_worker()
-
-            self.client.close()
-            self.client = None
-
-            self.confirm_btn.setText("Open Serial Port")
-            QMessageBox.information(self, "Info", f"Serial port {self.selected_port} closed")
+        if self.client:
+            self.cleanup_modbus_client()
+            QMessageBox.information(
+                self,
+                "Info",
+                f"Serial port {self.selected_port} closed"
+            )
             return
         else:
             self.selected_port = self.port_combo.currentData()
@@ -771,16 +771,27 @@ class MainWindow(QMainWindow):
 
             if self.client.connect():
                 self.confirm_btn.setText("Close Serial Port")
-                self.status_message_label.setText(f"串口 {self.selected_port} 已打开")
+                self.status_message_label.setText(
+                    f"串口 {self.selected_port} 已打开"
+                )
 
-                self.start_modbus_scan_worker()
+                if self.is_mqtt_connected:
+                    self.start_modbus_scan_worker()
 
-                self.scan_config_updated.emit({
-                    "cfg": self.current_cfg,
-                    "freq": self.freq_seconds,
-                    "actuator_cfg": self.actuator_cfg,
-                    "actuator_freq": self.actuator_freq,
+                    self.scan_config_updated.emit({
+                        "cfg": self.current_cfg,
+                        "freq": self.freq_seconds,
+                        "actuator_cfg": self.actuator_cfg,
+                        "actuator_freq": self.actuator_freq,
                     })
+
+                    self.status_message_label.setText(
+                        f"串口 {self.selected_port} 已打开，Modbus scan started"
+                    )
+                else:
+                    self.status_message_label.setText(
+                        f"串口 {self.selected_port} 已打开，waiting for MQTT connection"
+                    )
                 
                 # 如果已经有配置，则启动定时读取
                 # if self.current_cfg and self.freq_seconds > 0:
@@ -790,6 +801,20 @@ class MainWindow(QMainWindow):
                 QMessageBox.critical(self, "Error", f"无法连接串口 {self.selected_port}!")
                 self.client = None
                 self.confirm_btn.setText("Open Serial Port")
+
+    def cleanup_modbus_client(self):
+        """Stop Modbus scan worker and release the serial port."""
+        self.stop_modbus_scan_worker()
+
+        if self.client:
+            try:
+                self.client.close()
+            except Exception as e:
+                print(f"Failed to close Modbus client: {e}")
+            finally:
+                self.client = None
+
+        self.confirm_btn.setText("Open Serial Port")
         
     def read_registers(self):
         if not self.client or not self.client.connected:
@@ -980,7 +1005,20 @@ class MainWindow(QMainWindow):
             f"正在设置 CH{channel} 为 {'ON' if checked else 'OFF'}..."
         )
 
+        relay_cfg = None
+        for item in self.actuator_cfg:
+            if str(item.get("actuator_type", "")).upper() == "RELAY_MODULE":
+                relay_cfg = item
+                break
+
+        if not relay_cfg:
+            QMessageBox.warning(self, "Warning", "No relay module configured!")
+            return
+
         self.relay_command_requested.emit({
+            "device_id": relay_cfg.get("id"),
+            "slave_id": relay_cfg.get("slave_id", 1),
+            "reg_address": relay_cfg.get("reg_address", 0),
             "channel": channel,
             "checked": checked,
             "old_state": old_state,
@@ -1044,6 +1082,26 @@ class MainWindow(QMainWindow):
         # 保存配置
         self.save_mqtt_settings()
         
+        try:
+            self.mqtt.connected.disconnect(self.on_mqtt_connected)
+        except TypeError:
+            pass
+
+        try:
+            self.mqtt.disconnected.disconnect(self.on_mqtt_disconnected)
+        except TypeError:
+            pass
+
+        try:
+            self.mqtt.message_received.disconnect(self.on_mqtt_message_received)
+        except TypeError:
+            pass
+
+        try:
+            self.mqtt.connection_error.disconnect(self.on_mqtt_error)
+        except TypeError:
+            pass
+
         self.mqtt.connected.connect(self.on_mqtt_connected)
         self.mqtt.disconnected.connect(self.on_mqtt_disconnected)
         self.mqtt.message_received.connect(self.on_mqtt_message_received)
@@ -1060,6 +1118,8 @@ class MainWindow(QMainWindow):
         return val == last_status_vals[ch]
 
     def disconnect_mqtt(self):
+        self.stop_modbus_scan_worker()
+
         self.mqtt.disconnect()
         self.mqtt_connect_btn.setEnabled(True)
         self.mqtt_disconnect_btn.setEnabled(False)
@@ -1113,42 +1173,40 @@ class MainWindow(QMainWindow):
 
     # 信号槽
     def on_mqtt_connected(self):
-        self.mqtt_status_label.setText("MQTT: ✅ connected")
+        self.is_mqtt_connected = True
+
+        self.mqtt_status_label.setText("MQTT: connected")
         self.mqtt_status_label.setStyleSheet("color: green; font-weight: bold;")
         self.mqtt_connect_btn.setEnabled(False)
         self.mqtt_disconnect_btn.setEnabled(True)
-        # self.status_message_label.setText("")  
-        # QMessageBox.information(self, "MQTT", "成功连接到 MQTT Broker！")
-        # 只有当串口已打开 且 有配置 时，才启动定时读取
-        if (self.client and self.client.connected and 
-            self.current_cfg and len(self.current_cfg) > 0 and 
-            self.freq_seconds > 0):
-            
-            self.read_timer.start(self.freq_seconds * 1000)
-            self.status_message_label.setText(f"MQTT 已连接，开始周期读取（每 {self.freq_seconds} 秒）")
+
+        if self.client and self.client.connected:
+            self.start_modbus_scan_worker()
+            self.status_message_label.setText(
+                "MQTT connected, Modbus periodic scan started"
+            )
         else:
-            self.status_message_label.setText("MQTT 已连接，等待串口打开或配置下发...")
-        
-        if (self.client and self.client.connected and 
-            self.actuator_cfg and len(self.actuator_cfg) > 0 and 
-            self.actuator_freq > 0):
-            if not hasattr(self, 'actuator_read_timer'):
-                self.actuator_read_timer = QTimer()
-                self.actuator_read_timer.timeout.connect(self.read_actuators_by_cfg)
-            self.actuator_read_timer.stop()
-            if self.actuator_freq > 0:
-                self.actuator_read_timer.start(self.actuator_freq * 1000)
+            self.status_message_label.setText(
+                "MQTT connected, waiting for serial port to open"
+            )
 
     def on_mqtt_disconnected(self):
-        self.mqtt_status_label.setText("MQTT: ❌ disconnected")
+        self.is_mqtt_connected = False
+        self.stop_modbus_scan_worker()
+
+        self.read_timer.stop()
+        self.actuator_read_timer.stop()
+
+        self.mqtt_status_label.setText("MQTT: disconnected")
         self.mqtt_status_label.setStyleSheet("color: red; font-weight: bold;")
         self.mqtt_connect_btn.setEnabled(True)
         self.mqtt_disconnect_btn.setEnabled(False)
         self.status_message_label.setText("")
-        if self.read_timer.isActive():
-            self.read_timer.stop()
+
         if self.mqtt_tenant_id_input.text().strip():
-            self.status_message_label.setText(f"已订阅设备配置主题 (Tenant: {self.mqtt_tenant_id_input.text().strip()})")
+            self.status_message_label.setText(
+                f"已订阅设备配置主题 (Tenant: {self.mqtt_tenant_id_input.text().strip()})"
+            )   
 
     def on_mqtt_message_received(self, topic, payload):
         # 这里可以把收到的消息显示在界面上（你目前没有输出面板，可以自行添加 QTextEdit）
@@ -1169,19 +1227,118 @@ class MainWindow(QMainWindow):
             print(f"Error processing MQTT message: {e}")
 
     def handle_action_message(self, data):
-        control_mode = data.get("control_mode", "BINARY")
+        control_mode = str(
+            data.get("control_mode", "BINARY")
+        ).upper()
+
         action_data = data.get("data")
 
-        if not action_data:
-            self.status_message_label.setText("Invalid action message: missing data")
+        if not isinstance(action_data, dict) or not action_data:
+            self.status_message_label.setText(
+                "Invalid action message: missing or invalid data"
+            )
             return
 
         if not hasattr(self, "scan_worker") or not self.scan_worker:
-            self.status_message_label.setText("Scan worker not running, action skipped")
+            self.status_message_label.setText(
+                "Scan worker not running, action skipped"
+            )
             return
 
-        worker_action = dict(action_data)
-        worker_action["control_mode"] = control_mode
+        # Keep the existing relay / binary path unchanged.
+        if control_mode != "ANALOG":
+            worker_action = dict(action_data)
+            worker_action["control_mode"] = control_mode
+            self.scan_action_requested.emit(worker_action)
+            return
+
+        # ===== Analog action normalization =====
+        # Accept format A:
+        # {"device_id": "...", "val": 70}
+        # {"device_id": "...", "value": 70}
+        #
+        # Accept format B:
+        # {"<analog_device_id>": 70}
+
+        device_id = action_data.get("device_id")
+        value = action_data.get(
+            "val",
+            action_data.get("value"),
+        )
+
+        if not device_id:
+            analog_ids = {
+                item.get("id")
+                for item in self.actuator_cfg
+                if str(
+                    item.get("actuator_type", "")
+                ).upper() == "ANALOG_MODULE"
+            }
+
+            matched_items = [
+                (key, item_value)
+                for key, item_value in action_data.items()
+                if key in analog_ids
+            ]
+
+            if len(matched_items) != 1:
+                self.status_message_label.setText(
+                    "Invalid analog action: cannot identify one analog device"
+                )
+
+                return
+
+            device_id, value = matched_items[0]
+
+        if value is None:
+            self.status_message_label.setText(
+                "Invalid analog action: missing value"
+            )
+            return
+
+        analog_cfg = next(
+            (
+                item
+                for item in self.actuator_cfg
+                if item.get("id") == device_id
+                and str(
+                    item.get("actuator_type", "")
+                ).upper() == "ANALOG_MODULE"
+            ),
+            None,
+        )
+
+        if not analog_cfg:
+            self.status_message_label.setText(
+                f"Analog config not found: {device_id}"
+            )
+            return
+
+        try:
+            value = int(value)
+        except (TypeError, ValueError):
+            self.status_message_label.setText(
+                f"Invalid analog value: {value}"
+            )
+            return
+
+        minimum = int(analog_cfg.get("analog_min", 0))
+        maximum = int(analog_cfg.get("analog_max", 100))
+        value = max(minimum, min(maximum, value))
+
+        worker_action = {
+            "control_mode": "ANALOG",
+            "device_id": device_id,
+            "slave_id": analog_cfg.get("slave_id", 1),
+            "reg_address": analog_cfg.get("reg_address", 0),
+            "val": value,
+            "prerequisite": analog_cfg.get("prerequisite") or {},
+        }
+
+        self.status_message_label.setText(
+            f"Cloud analog request: {device_id[:8]} → {value}"
+        )
+
         self.scan_action_requested.emit(worker_action)
 
     def handle_config_message(self, data):
@@ -1224,6 +1381,59 @@ class MainWindow(QMainWindow):
 
         if hasattr(self, "scan_worker") and self.scan_worker:
             self.emit_scan_config_to_worker()
+
+    def on_analog_value_change_requested(self, device_id: str, value: int):
+        """Handle a local analog slider release."""
+
+        if not self._check_client_ready():
+            self.update_realtime_display(None)
+            return
+
+        if not hasattr(self, "scan_worker") or not self.scan_worker:
+            self.status_message_label.setText(
+                "Scan worker not running, analog control skipped"
+            )
+            self.update_realtime_display(None)
+            return
+
+        analog_cfg = next(
+            (
+                item
+                for item in self.actuator_cfg
+                if item.get("id") == device_id
+                and str(item.get("actuator_type", "")).upper()
+                == "ANALOG_MODULE"
+            ),
+            None,
+        )
+
+        if not analog_cfg:
+            self.status_message_label.setText(
+                f"Analog config not found: {device_id}"
+            )
+            self.update_realtime_display(None)
+            return
+
+        minimum = int(analog_cfg.get("analog_min", 0))
+        maximum = int(analog_cfg.get("analog_max", 100))
+        value = max(minimum, min(maximum, int(value)))
+
+        worker_action = {
+            "control_mode": "ANALOG",
+            "device_id": device_id,
+            "slave_id": analog_cfg.get("slave_id", 1),
+            "reg_address": analog_cfg.get("reg_address", 0),
+            "val": value,
+           "analog_min": minimum,
+            "analog_max": maximum,
+            "prerequisite": analog_cfg.get("prerequisite") or {},
+        }
+
+        self.status_message_label.setText(
+            f"Setting analog {device_id[:8]} to {value}..."
+        )
+
+        self.scan_action_requested.emit(worker_action)
                     
             
     def read_modbus_by_cfg(self):
@@ -1539,27 +1749,110 @@ class MainWindow(QMainWindow):
         # 🌟 完美的解耦刷新逻辑：
         # 如果传感器数据为 None（说明是执行器任务单独触发），或者日常传感器更新时顺便检查右侧是否为空
         if sensor_dict is None or self.actuator_data_container.count() == 0:
-            
-            # 🌟 精准清空：只铲除右侧执行器容器里的旧组件，左侧传感器由于没有被铲除，数字绝不会跳动或闪烁
             while self.actuator_data_container.count():
                 child = self.actuator_data_container.takeAt(0)
                 if child.widget():
                     child.widget().deleteLater()
 
-            if hasattr(self, 'last_actuator_states') and self.last_actuator_states:
-                title_act = QLabel("Actuator Status (Discrete Inputs)")
-                title_act.setStyleSheet("font-weight: bold; color: #00ccff; font-size: 16px;")
+            actuator_states = getattr(self, "last_actuator_states", {}) or {}
+            actuator_cfg = getattr(self, "actuator_cfg", []) or []
+
+            relay_items = [
+                item for item in actuator_cfg
+                if str(
+                    item.get("actuator_type", "RELAY_MODULE")
+                ).upper() == "RELAY_MODULE"
+            ]
+
+            analog_items = [
+                item for item in actuator_cfg
+                if str(item.get("actuator_type", "")).upper() == "ANALOG_MODULE"
+            ]
+
+            added_any = False
+
+            if actuator_cfg:
+                title_act = QLabel("Actuators / Relays")
+                title_act.setStyleSheet(
+                    "font-weight: bold; color: #00ccff; font-size: 16px;"
+                )
                 self.actuator_data_container.addWidget(title_act)
 
-                for device_id, states in self.last_actuator_states.items():
+            # Show relays first, so the analog prerequisite is easy to understand.
+            for item in relay_items:
+                device_id = item.get("id")
+                states = actuator_states.get(device_id)
+
+                if isinstance(states, list):
                     actuator_widget = ActuatorStatusWidget(device_id, states)
                     self.actuator_data_container.addWidget(actuator_widget)
-            else:
+                    added_any = True
+
+            # Then show analog modules as sliders.
+            for item in analog_items:
+                device_id = item.get("id")
+                value = actuator_states.get(device_id)
+
+                prerequisite = item.get("prerequisite") or {}
+                prerequisite_device_id = prerequisite.get("device_id")
+                relay_slave_id = prerequisite.get("slave_id")
+
+                coil_address = prerequisite.get(
+                    "coil_address",
+                    prerequisite.get("reg_address", 0),
+                )
+
+                try:
+                    coil_address = int(coil_address)
+                except (TypeError, ValueError):
+                    coil_address = 0
+
+                required_state = bool(
+                    prerequisite.get("required_state", True)
+                )
+
+                relay_states = actuator_states.get(
+                    prerequisite_device_id
+                )
+
+                relay_state = None
+                if (
+                    isinstance(relay_states, list)
+                    and 0 <= coil_address < len(relay_states)
+                ):
+                    relay_state = bool(relay_states[coil_address])
+
+                prerequisite_ok = (
+                    relay_state is not None
+                    and relay_state == required_state
+                )
+
+                analog_widget = AnalogActuatorWidget(
+                    device_id=device_id,
+                    value=value,
+                    minimum=item.get("analog_min", 0),
+                    maximum=item.get("analog_max", 100),
+                    relay_slave_id=relay_slave_id,
+                    relay_channel=coil_address,
+                    relay_state=relay_state,
+                    required_state=required_state,
+                    prerequisite_ok=prerequisite_ok,
+                )
+
+                analog_widget.value_change_requested.connect(
+                    self.on_analog_value_change_requested
+                )
+
+                self.actuator_data_container.addWidget(analog_widget)
+                added_any = True
+
+            if not added_any:
                 no_act_data = QLabel("暂无执行器状态")
-                no_act_data.setStyleSheet("color: #888; font-size: 14px;")
+                no_act_data.setStyleSheet(
+                    "color: #888; font-size: 14px;"
+                )
                 self.actuator_data_container.addWidget(no_act_data)
-                
-            # 垫个弹簧保持右侧紧凑
+
             self.actuator_data_container.addStretch(1)
             
     def closeEvent(self, event):
@@ -1567,6 +1860,12 @@ class MainWindow(QMainWindow):
         self.save_mqtt_settings()
         self.save_current_cfg()
         event.accept()
+
+    def get_first_relay_cfg(self):
+        for item in self.actuator_cfg:
+            if str(item.get("actuator_type", "")).upper() == "RELAY_MODULE":
+                return item
+        return None
 
     def relay_turn_on(self):
         """打开指定继电器通道"""
@@ -1586,7 +1885,15 @@ class MainWindow(QMainWindow):
 
         self.status_message_label.setText(f"正在打开继电器 CH{ch}...")
 
+        relay_cfg = self.get_first_relay_cfg()
+        if not relay_cfg:
+            QMessageBox.warning(self, "Warning", "No relay module configured!")
+            return
+
         self.relay_command_requested.emit({
+            "device_id": relay_cfg.get("id"),
+            "slave_id": relay_cfg.get("slave_id", 1),
+            "reg_address": relay_cfg.get("reg_address", 0),
             "channel": ch,
             "checked": True,
             "old_state": old_state,
@@ -1610,7 +1917,15 @@ class MainWindow(QMainWindow):
 
         self.status_message_label.setText(f"正在关闭继电器 CH{ch}...")
 
+        relay_cfg = self.get_first_relay_cfg()
+        if not relay_cfg:
+            QMessageBox.warning(self, "Warning", "No relay module configured!")
+            return
+
         self.relay_command_requested.emit({
+            "device_id": relay_cfg.get("id"),
+            "slave_id": relay_cfg.get("slave_id", 1),
+            "reg_address": relay_cfg.get("reg_address", 0),
             "channel": ch,
             "checked": False,
             "old_state": old_state,
@@ -1638,7 +1953,15 @@ class MainWindow(QMainWindow):
             f"正在翻转继电器 CH{ch} → {'ON' if new_state else 'OFF'}..."
         )
 
+        relay_cfg = self.get_first_relay_cfg()
+        if not relay_cfg:
+            QMessageBox.warning(self, "Warning", "No relay module configured!")
+            return
+
         self.relay_command_requested.emit({
+            "device_id": relay_cfg.get("id"),
+            "slave_id": relay_cfg.get("slave_id", 1),
+            "reg_address": relay_cfg.get("reg_address", 0),
             "channel": ch,
             "checked": new_state,
             "old_state": old_state,
@@ -1651,9 +1974,7 @@ class MainWindow(QMainWindow):
             
         ch = self.relay_channel_spin.value()
         delay_ms = self.flash_delay_spin.value()
-        
-        print(f"【调试】准备调用 flash_coil, CH={ch}, delay={delay_ms}ms")   # ← 加这行
-        
+                
         success = self.client.flash_coil(ch, delay_ms=delay_ms)
         
         if success:
@@ -1720,10 +2041,17 @@ class MainWindow(QMainWindow):
         return True
     
     def start_modbus_scan_worker(self):
+        if not self.is_mqtt_connected:
+            return
+
         if not self.client or not self.client.connected:
             return
 
-        if hasattr(self, "scan_thread") and self.scan_thread and self.scan_thread.isRunning():
+        if (
+            hasattr(self, "scan_thread")
+            and self.scan_thread
+            and self.scan_thread.isRunning()
+        ):
             return
 
         self.scan_thread = QThread(self)
@@ -1791,7 +2119,14 @@ class MainWindow(QMainWindow):
 
     def on_actuator_status_ready(self, current_states, changed):
         self.last_actuator_states = current_states.copy()
-        self.update_realtime_display(None)
+
+        need_refresh = (
+            changed
+            or self.actuator_data_container.count() == 0
+        )
+
+        if need_refresh:
+            self.update_realtime_display(None)
 
         if changed and current_states:
             output_json = {
@@ -1824,15 +2159,25 @@ class MainWindow(QMainWindow):
         payload_data = None
 
         if control_mode == "BINARY" and device_id and states is not None:
+            # Even if it was already in the requested state,
+            # use the returned real state to refresh the UI.
             self.last_actuator_states[device_id] = states
             self.relay_status = states[:self.coil_count_spin.value()]
             self.update_coils_display()
             self.update_realtime_display(None)
-            payload_data = {device_id: states}
 
-        if control_mode == "ANALOG" and device_id and value is not None:
-            self.last_actuator_states[device_id] = value
-            payload_data = {device_id: value}
+            if changed:
+                payload_data = {device_id: states}
+
+        elif control_mode == "ANALOG":
+            if changed and device_id and value is not None:
+                # Only save the new analog value after the Modbus write succeeded.
+                self.last_actuator_states[device_id] = value
+                payload_data = {device_id: value}
+
+            # On either success or failure, rebuild from the last confirmed value.
+            # This immediately rolls the slider back after a failed write.
+            self.update_realtime_display(None)
 
         if changed and payload_data is not None:
             output_json = {
@@ -1850,10 +2195,15 @@ class MainWindow(QMainWindow):
             )
 
             if not self.pause_mqtt_publish:
-                self.mqtt.publish(publish_topic, json.dumps(output_json), qos=0)
+                self.mqtt.publish(
+                    publish_topic,
+                    json.dumps(output_json),
+                    qos=0,
+                )
 
-        self.status_message_label.setText(result.get("message", "Action finished"))
-
+        self.status_message_label.setText(
+            result.get("message", "Action finished")
+        )
 
     def on_scan_worker_error(self, msg):
         print(msg)
