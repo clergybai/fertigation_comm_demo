@@ -9,6 +9,7 @@ import serial.tools.list_ports
 from widgets.combobox import BaudrateComboBox, ConverterComboBox, DataBitsComboBox, ParityComboBox, StopBitsComboBox
 from widgets.actuator_status_widget import ActuatorStatusWidget
 from widgets.analog_actuator_widget import AnalogActuatorWidget
+from widgets.act_rs_v5_control_widget import ActRsV5ControlWidget
 from common.const import WITHOUT_SERIAL, CONFIG_FILE
 from common.utils.modbus_logger import modbus_notifier
 from widgets.lineedit import HexAddressInput
@@ -1382,6 +1383,52 @@ class MainWindow(QMainWindow):
         if hasattr(self, "scan_worker") and self.scan_worker:
             self.emit_scan_config_to_worker()
 
+    def on_act_rs_v5_command_requested(self, command: dict):
+        """Send an ACT-RS-V5 FC16 command through the Modbus worker."""
+
+        if not self.client or not self.client.connected:
+            QMessageBox.warning(
+                self,
+                "Warning",
+                "Please open the serial port first.",
+            )
+            return
+
+        if not hasattr(self, "scan_worker") or not self.scan_worker:
+            QMessageBox.warning(
+                self,
+                "Warning",
+                "Modbus scan worker is not running.",
+            )
+            return
+
+        worker_action = {
+            "control_mode": "ACT_RS_V5",
+            "device_id": (
+                f"act-rs-v5-slave-{command['slave_id']}"
+            ),
+            "slave_id": command["slave_id"],
+            "actuator_kind": command["actuator_kind"],
+            "channel": command["channel"],
+            "command": command["command"],
+            "runtime": command["runtime"],
+        }
+
+        self.status_message_label.setText(
+            f"Sending ACT-RS-V5 command: "
+            f"slave={command['slave_id']}, "
+            f"type={command['actuator_kind']}, "
+            f"channel={command['channel']}, "
+            f"command={command['command']}, "
+            f"OPID=automatic, "
+            f"address={command['start_address']}, "
+            f"values=[{command['command_code']}, AUTO, "
+            f"{command['runtime_low']}, "
+            f"{command['runtime_high']}]"
+        )
+
+        self.scan_action_requested.emit(worker_action)
+
     def on_analog_value_change_requested(self, device_id: str, value: int):
         """Handle a local analog slider release."""
 
@@ -1770,6 +1817,21 @@ class MainWindow(QMainWindow):
             ]
 
             added_any = False
+
+            act_rs_title = QLabel("ACT-RS-V5 Manual Control")
+            act_rs_title.setStyleSheet(
+                "font-weight: bold; color: #00ccff; font-size: 16px;"
+            )
+            self.actuator_data_container.addWidget(act_rs_title)
+
+            act_rs_widget = ActRsV5ControlWidget(default_slave_id=1, )
+
+            act_rs_widget.command_requested.connect(
+                self.on_act_rs_v5_command_requested
+            )
+
+            self.actuator_data_container.addWidget(act_rs_widget)
+            added_any = True
 
             if actuator_cfg:
                 title_act = QLabel("Actuators / Relays")

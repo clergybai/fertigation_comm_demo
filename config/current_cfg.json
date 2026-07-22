@@ -19,7 +19,7 @@
       "scale": 0.1
     }
   ],
-  "freq": 10,
+  "freq": 30,
   "actuator_cfg": [
     {
       "id": "21a4a6ca-e14c-4796-abba-a7836db20c6e",
@@ -46,5 +46,5 @@
       "coil_count": 8
     }
   ],
-  "actuator_freq": 1
+  "actuator_freq": 5
 }
