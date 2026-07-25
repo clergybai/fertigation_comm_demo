@@ -115,7 +115,7 @@ class ModbusScanWorker(QObject):
     @pyqtSlot(dict)
     def enqueue_action(self, action_data: dict):
         """MQTT action：在 worker thread 中执行一次 Modbus action"""
-        breakpoint()
+        # breakpoint()
         self._execute_action(action_data)
 
     def _scan_sensor_once(self, cfg_list):
@@ -174,29 +174,80 @@ class ModbusScanWorker(QObject):
         for item in actuator_cfg:
             try:
                 device_id = item.get("id")
+                actuator_type = str(
+                    item.get("actuator_type", "RELAY_MODULE")
+                ).upper()
+
                 slave_id = item.get("slave_id", 1)
                 reg_address = item.get("reg_address", 0)
-                coil_count = item.get("coil_count", 8)
 
-                time.sleep(0.05)
+                if not device_id:
+                    self.error_occurred.emit("Actuator config missing device id")
+                    continue
 
-                with self.modbus_lock:
-                    states = self.client.read_coils(
-                        start_addr=0,
-                        count=coil_count,
-                    )
+                # ---------- Relay module: FC01 read coils ----------
+                if actuator_type == "RELAY_MODULE":
+                    coil_count = item.get("coil_count", 8)
 
-                if states is not None:
-                    current_states[device_id] = states
+                    time.sleep(0.05)
 
-                    last_states = self.last_actuator_states.get(device_id)
-                    if last_states != states:
-                        changed = True
+                    with self.modbus_lock:
+                        states = self.client.read_coils(
+                            start_addr=reg_address,
+                            count=coil_count,
+                            slave_id=slave_id,
+                        )
+
+                    if states is None:
+                        self.error_occurred.emit(
+                            f"Read relay module failed: {device_id}"
+                        )
+                        continue
+
+                    current_value = states
+
+                # ---------- Analog module: FC03 read holding register ----------
+                elif actuator_type == "ANALOG_MODULE":
+                    time.sleep(0.05)
+
+                    with self.modbus_lock:
+                        raw_value = self.client.read_data_with_slave(
+                            add=reg_address,
+                           count=1,
+                            slave_id=slave_id,
+                            converter=None,
+                            little_endian=False,
+                        )
+
+                    if isinstance(raw_value, list):
+                        raw_value = raw_value[0] if raw_value else None
+
+                    if raw_value is None:
+                        self.error_occurred.emit(
+                            f"Read analog module failed: {device_id}"
+                        )
+                        continue
+
+                    # Current temporary rule: scale = 1
+                    scale = item.get("scale", 1)
+                    current_value = raw_value * scale
+
                 else:
-                    self.error_occurred.emit(f"读取离散输入失败: {device_id}")
+                    self.error_occurred.emit(
+                       f"Unsupported actuator type: {actuator_type}"
+                    )
+                    continue
+
+                current_states[device_id] = current_value
+
+                last_value = self.last_actuator_states.get(device_id)
+                if last_value != current_value:
+                    changed = True
 
             except Exception as e:
-                self.error_occurred.emit(f"读取 actuator 失败: {e}")
+                self.error_occurred.emit(
+                    f"Read actuator failed: {e}"
+                )
 
         self.last_actuator_states = current_states.copy()
         self.actuator_status_ready.emit(current_states, changed)
@@ -255,8 +306,9 @@ class ModbusScanWorker(QObject):
                 return
 
             if control_mode == "ANALOG":
-                breakpoint()
+                # breakpoint()
                 prerequisite = action_data.get("prerequisite")
+
                 if prerequisite:
                     prerequisite_device_id = prerequisite.get("device_id")
                     device_states = self.last_actuator_states.get(prerequisite_device_id)
@@ -343,17 +395,32 @@ class ModbusScanWorker(QObject):
         
     @pyqtSlot(dict)
     def execute_relay_command(self, command: dict):
-        """GUI Relay Control: 在 worker thread 中执行手动继电器控制"""
-        channel = command.get("channel", 0)
-        checked = command.get("checked", False)
-        old_state = command.get("old_state", False)
+        """GUI Relay Control: execute manual relay control in worker thread."""
+
+        channel = int(command.get("channel", 0))
+        checked = bool(command.get("checked", False))
+        old_state = bool(command.get("old_state", False))
+
+        device_id = command.get("device_id")
+        slave_id = int(command.get("slave_id", self.client.slave_id))
+        reg_address = int(command.get("reg_address", 0))
+
+        address = reg_address + channel
 
         try:
             with self.modbus_lock:
-                success = self.client.write_single_coil(channel, checked)
+                success = self.client.write_single_coil_with_slaveid(
+                    slave_id=slave_id,
+                    address=address,
+                    value=checked,
+                )
 
             self.relay_command_finished.emit({
+                "device_id": device_id,
+                "slave_id": slave_id,
+                "reg_address": reg_address,
                 "channel": channel,
+                "address": address,
                 "checked": checked,
                 "old_state": old_state,
                 "success": success,
@@ -361,7 +428,11 @@ class ModbusScanWorker(QObject):
 
         except Exception as e:
             self.relay_command_finished.emit({
+                "device_id": device_id,
+                "slave_id": slave_id,
+                "reg_address": reg_address,
                 "channel": channel,
+                "address": address,
                 "checked": checked,
                 "old_state": old_state,
                 "success": False,

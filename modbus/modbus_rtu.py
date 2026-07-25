@@ -522,7 +522,8 @@ class ModbusRTUClient:
 
         except Exception as e:
             logger.error(f"read_coils error: {e}")
-            self.connected = False
+            # Do not mark the serial client as disconnected on a single read failure.
+            # The serial port may still be open; let the next scan retry.
             return None
 
     def read_discrete_inputs(self, start_addr=0, count=8, slave_id=None):
@@ -563,15 +564,14 @@ class ModbusRTUClient:
         self.slave_id = slave_id
         
         try:
-            self.write_single_coil(address, value)
+            return self.write_single_coil(address, value)
         finally:
-            # 恢复原来的 slave_id，避免影响其他地方
             self.slave_id = original_slave_id
 
     def write_single_holding_register(self, address: int, value: int, slave_id: Optional[int] = None) -> bool:
         """写单个保存寄存器 (功能码 06H)"""
         # return True for test
-        return True
+        # return True
         
         if not self.connected:
             if not self.connect():
