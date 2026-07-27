@@ -285,6 +285,98 @@ class ModbusScanWorker(QObject):
         self.act_rs_v5_opids[key] = next_opid
         return next_opid
 
+    @staticmethod
+    def _normalize_act_rs_v5_kind(actuator_kind: str) -> str:
+        normalized = str(actuator_kind).strip().upper()
+        if normalized == "SWITCH":
+            return "SWITCH"
+        if normalized in {
+            "OPEN_CLOSE",
+            "OPEN-CLOSE",
+            "OPEN_CLOSE_ACTUATOR",
+        }:
+            return "OPEN_CLOSE"
+        raise ValueError(
+            f"Unsupported ACT-RS-V5 actuator kind: {actuator_kind}"
+        )
+
+    @classmethod
+    def _act_rs_v5_status_address(
+        cls,
+        actuator_kind: str,
+        channel: int,
+    ) -> int:
+        normalized_kind = cls._normalize_act_rs_v5_kind(actuator_kind)
+
+        if normalized_kind == "SWITCH":
+            if not 1 <= channel <= 16:
+                raise ValueError(
+                    f"ACT-RS-V5 switch channel must be 1-16, got {channel}"
+                )
+            return 203 + (channel - 1) * 4
+
+        if not 1 <= channel <= 24:
+            raise ValueError(
+                f"ACT-RS-V5 open/close channel must be 1-24, got {channel}"
+            )
+        return 267 + (channel - 1) * 4
+
+    def _read_act_rs_v5_status(
+        self,
+        slave_id: int,
+        actuator_kind: str,
+        channel: int,
+    ):
+        normalized_kind = self._normalize_act_rs_v5_kind(actuator_kind)
+        status_address = self._act_rs_v5_status_address(
+            normalized_kind,
+            channel,
+        )
+
+        with self.modbus_lock:
+            registers = self.client.read_data_with_slave(
+                add=status_address,
+                count=4,
+                slave_id=slave_id,
+                converter=None,
+                little_endian=False,
+            )
+
+        if not isinstance(registers, list) or len(registers) < 4:
+            return None
+
+        opid = int(registers[0]) & 0xFFFF
+        state_code = int(registers[1]) & 0xFFFF
+        runtime_low = int(registers[2]) & 0xFFFF
+        runtime_high = int(registers[3]) & 0xFFFF
+        remaining_runtime = runtime_low | (runtime_high << 16)
+
+        if normalized_kind == "SWITCH":
+            state_name = {
+                0: "READY / OFF",
+                201: "ON",
+            }.get(state_code, f"UNKNOWN ({state_code})")
+        else:
+            state_name = {
+                0: "READY / STOPPED",
+                301: "OPENING",
+                302: "CLOSING",
+            }.get(state_code, f"UNKNOWN ({state_code})")
+
+        self.act_rs_v5_opids[(slave_id, normalized_kind, channel)] = opid
+
+        return {
+            "slave_id": slave_id,
+            "actuator_kind": normalized_kind,
+            "channel": channel,
+            "status_address": status_address,
+            "registers": [int(value) & 0xFFFF for value in registers[:4]],
+            "opid": opid,
+            "state_code": state_code,
+            "state_name": state_name,
+            "remaining_runtime": remaining_runtime,
+        }
+
     def _execute_action(self, action_data):
         if not self.client or not self.client.connected:
             self.error_occurred.emit("Modbus client not connected, action skipped")
@@ -294,10 +386,101 @@ class ModbusScanWorker(QObject):
             control_mode = str(action_data.get("control_mode", "BINARY")).strip().upper()
             device_id = action_data.get("device_id")
 
+            if control_mode == "ACT_RS_V5_STATUS":
+                slave_id = int(action_data.get("slave_id", 1))
+                channel = int(action_data.get("channel", 1))
+                actuator_kind = self._normalize_act_rs_v5_kind(
+                    action_data.get("actuator_kind", "SWITCH")
+                )
+
+                status = self._read_act_rs_v5_status(
+                    slave_id=slave_id,
+                    actuator_kind=actuator_kind,
+                    channel=channel,
+                )
+
+                if status is None:
+                    result = {
+                        "device_id": device_id,
+                        "control_mode": control_mode,
+                        "slave_id": slave_id,
+                        "actuator_kind": actuator_kind,
+                        "channel": channel,
+                        "success": False,
+                        "changed": False,
+                        "message": "ACT-RS-V5 channel status read failed",
+                    }
+                else:
+                    result = {
+                        "device_id": device_id,
+                        "control_mode": control_mode,
+                        "success": True,
+                        "changed": False,
+                        "message": "ACT-RS-V5 channel status read succeeded",
+                        **status,
+                    }
+
+                self.action_result_ready.emit(result)
+                return
+
+            if control_mode == "ACT_RS_V5_DETECT":
+                slave_id = int(action_data.get("slave_id", 1))
+
+                with self.modbus_lock:
+                    registers = self.client.read_data_with_slave(
+                        add=101,
+                        count=40,
+                        slave_id=slave_id,
+                        converter=None,
+                        little_endian=False,
+                    )
+
+                if not isinstance(registers, list) or len(registers) < 40:
+                    result = {
+                        "device_id": device_id,
+                        "control_mode": control_mode,
+                        "slave_id": slave_id,
+                        "success": False,
+                        "changed": False,
+                        "message": "ACT-RS-V5 connected-channel detection failed",
+                    }
+                else:
+                    safe_registers = [
+                        int(value) & 0xFFFF
+                        for value in registers[:40]
+                    ]
+                    switch_channels = [
+                        index + 1
+                        for index, value in enumerate(safe_registers[:16])
+                        if value == 102
+                    ]
+                    open_close_channels = [
+                        index + 1
+                        for index, value in enumerate(safe_registers[16:])
+                        if value == 112
+                    ]
+
+                    result = {
+                        "device_id": device_id,
+                        "control_mode": control_mode,
+                        "slave_id": slave_id,
+                        "success": True,
+                        "changed": False,
+                        "switch_channels": switch_channels,
+                        "open_close_channels": open_close_channels,
+                        "registers": safe_registers,
+                        "message": "ACT-RS-V5 connected-channel detection succeeded",
+                    }
+
+                self.action_result_ready.emit(result)
+                return
+
             if control_mode == "ACT_RS_V5":
                 slave_id = int(action_data.get("slave_id", 1))
                 channel = int(action_data.get("channel", 1))
-                actuator_kind = str(action_data.get("actuator_kind", "SWITCH")).strip().upper()
+                actuator_kind = self._normalize_act_rs_v5_kind(
+                    action_data.get("actuator_kind", "SWITCH")
+                )
                 command_name = str(action_data.get("command", "OFF")).strip().upper()
                 runtime = int(action_data.get("runtime", 0))
 
@@ -372,6 +555,15 @@ class ModbusScanWorker(QObject):
                 opid_key = (slave_id, actuator_kind, channel)
 
                 if opid_value is None:
+                    if opid_key not in self.act_rs_v5_opids:
+                        # Synchronize from the real channel before generating
+                        # the next OPID. A failed read falls back to 0.
+                        self._read_act_rs_v5_status(
+                            slave_id=slave_id,
+                            actuator_kind=actuator_kind,
+                            channel=channel,
+                        )
+
                     opid = self._next_act_rs_v5_opid(
                         slave_id=slave_id,
                         actuator_kind=actuator_kind,

@@ -228,12 +228,6 @@ class ModbusRTUClient:
                             pdu_bytes.append(packet.address & 0xFF)
                             
                         if func_code == 0x10:
-                            print(
-                                "FC16 PACKET DEBUG:",
-                                type(packet).__name__,
-                                vars(packet),
-                            )
-
                             register_values = getattr(packet, "registers", None)
 
                             if register_values is None:
