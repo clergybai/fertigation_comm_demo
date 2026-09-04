@@ -602,77 +602,121 @@ class ModbusRTUClient:
         finally:
             self.slave_id = original_slave_id
         
+    def _get_serial_port(self):
+        """获取底层串口对象，供手工发送原始 RTU 报文使用。"""
+        serial_port = None
 
-    def write_slave_id_broadcast(self, new_slave_id: int) -> bool:
-        """
-        专门针对该485设备设计的：通过0x00广播地址强制改写 Slave ID (功能码 10H)
-        """
+        if hasattr(self.client, 'framer'):
+            framer = self.client.framer
+            if hasattr(framer, 'client') and hasattr(framer.client, 'serial'):
+                serial_port = framer.client.serial
+            elif hasattr(framer, '_client') and hasattr(framer._client, 'serial'):
+                serial_port = framer._client.serial
+
+        if serial_port is None and hasattr(self.client, 'socket'):
+            serial_port = self.client.socket
+
+        return serial_port
+
+    def _build_write_single_register_packet(self, slave_id: int, register_address: int, value: int) -> bytes:
+        """构建功能码 06H 的 RTU 原始报文。"""
+        import struct
+
+        packet_without_crc = struct.pack(
+            ">BBHH",
+            slave_id & 0xFF,
+            0x06,
+            register_address & 0xFFFF,
+            value & 0xFFFF
+        )
+
+        crc = 0xFFFF
+        for byte in packet_without_crc:
+            crc ^= byte
+            for _ in range(8):
+                if crc & 1:
+                    crc = (crc >> 1) ^ 0xA001
+                else:
+                    crc >>= 1
+
+        return packet_without_crc + struct.pack("<H", crc)
+
+    def _write_slave_id_raw(self, target_slave_id: int, register_address: int, new_slave_id: int) -> bool:
+        """用 06H 指令把指定寄存器改为新的 Slave ID。"""
         try:
             if not self.connected:
                 if not self.connect():
-                    logger.warning("串口未连接，无法发送广播改写指令")
+                    logger.warning("串口未连接，无法发送改写 Slave ID 指令")
                     return False
 
-            logger.info(f"发送广播改写设备ID指令，目标新ID: {new_slave_id}")
-
-            import struct
-            import time
-
-            # 1. 严格手工组装 0x00 广播功能码 10H 物理帧
-            # 格式：[00] [10] [寄存器高低] [数量高低] [字节数] [新ID高低]
-            packet_without_crc = struct.pack(
-                ">BBHHB H", 
-                0x00,                     # 强制第一位为 0x00 广播地址
-                0x10,                     # 功能码 10H
-                0x0000,                   # 寄存器起始地址 00 00
-                0x0001,                   # 寄存器修改数量 00 01
-                0x02,                     # 数据字节数 02
-                new_slave_id              # 写入的新 ID
-            )
-
-            # 2. 动态计算标准的 CRC16 校验码
-            crc = 0xFFFF
-            for byte in packet_without_crc:
-                crc ^= byte
-                for _ in range(8):
-                    if crc & 1:
-                        crc = (crc >> 1) ^ 0xA001
-                    else:
-                        crc >>= 1
-            
-            full_packet = packet_without_crc + struct.pack("<H", crc)
-
-            # 3. 获取底层物理串口（复用你 read_device_id_broadcast 里的 socket 获取逻辑）
-            serial_port = None
-            if hasattr(self.client, 'socket'):
-                serial_port = self.client.socket
-
+            serial_port = self._get_serial_port()
             if serial_port is None:
                 logger.error("无法获取底层 serial 对象")
                 return False
 
-            # 4. 清空物理缓存
+            full_packet = self._build_write_single_register_packet(
+                slave_id=target_slave_id,
+                register_address=register_address,
+                value=new_slave_id
+            )
+
             serial_port.reset_input_buffer()
             serial_port.reset_output_buffer()
 
-            # 5. 手动触发你写好的 TX 拦截器，让 UI 界面能高亮显示这一行原始报文
             self._log_raw_packet("TX", full_packet)
 
-            # 6. 物理发射
             serial_port.write(full_packet)
             serial_port.flush()
 
-            # 7. 广播是不回传的，但为了安全，给串口和硬件留出 150ms 写入和清空碎数据的时间
-            time.sleep(0.15)
-            if serial_port.in_waiting > 0:
-                dirty_data = serial_port.read(serial_port.in_waiting)
-                self._log_raw_packet("RX", dirty_data) # 顺手记录一下可能存在的异常回传
+            expect_response = target_slave_id != 0
+            if expect_response:
+                start_time = time.time()
+                response = b""
+                while time.time() - start_time < 1.0:
+                    if serial_port.in_waiting > 0:
+                        response += serial_port.read(serial_port.in_waiting)
+                        if len(response) >= 8:
+                            break
+                    time.sleep(0.02)
+
+                if response:
+                    self._log_raw_packet("RX", response)
+
+                if len(response) < 8:
+                    logger.warning("定向改写 Slave ID 未收到完整响应")
+                    return False
+
+                expected_response = full_packet[:6]
+                if response[:6] != expected_response:
+                    logger.warning(f"定向改写 Slave ID 响应异常: {response.hex(' ')}")
+                    return False
+            else:
+                time.sleep(0.15)
+                if serial_port.in_waiting > 0:
+                    dirty_data = serial_port.read(serial_port.in_waiting)
+                    self._log_raw_packet("RX", dirty_data)
 
             return True
 
         except Exception as e:
-            logger.error(f"广播改写设备ID异常: {e}")
+            logger.error(f"改写 Slave ID 异常: {e}")
             return False
+
+    def write_slave_id(self, current_slave_id: int, register_address: int, new_slave_id: int) -> bool:
+        """按当前 Slave ID 定向修改单个设备地址。"""
+        logger.info(
+            f"发送定向改写设备ID指令，当前ID: {current_slave_id}, 地址寄存器: 0x{register_address:04X}, 新ID: {new_slave_id}"
+        )
+        return self._write_slave_id_raw(current_slave_id, register_address, new_slave_id)
+
+    def write_slave_id_broadcast(self, register_address: int, new_slave_id: int) -> bool:
+        """
+        通过 0x00 广播地址写入指定地址寄存器，尝试批量改写设备 Slave ID (功能码 06H)
+        """
+        logger.info(
+            f"发送广播改写设备ID指令，地址寄存器: 0x{register_address:04X}, 目标新ID: {new_slave_id}"
+        )
+        return self._write_slave_id_raw(0x00, register_address, new_slave_id)
 
     def flash_coil(self, address: int, delay_ms: int = 800):
         """闪开指令 - 完美物理控制 + 强行修正 UI 通讯 Log"""

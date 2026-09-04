@@ -14,14 +14,19 @@ class HexAddressInput(QLineEdit):
     
     valueChanged = pyqtSignal(int)
 
-    def __init__(self, parent=None, default_address: int = 0x0000, max_address: int = 0xFFFF):
+    def __init__(self, parent=None, default_address: int = 0x0000, max_address: int = 0xFFFF, allow_empty: bool = False):
         super().__init__(parent)
         
         self.max_address = max_address
         self._current_value = default_address
+        self.allow_empty = allow_empty
+        self._has_value = not allow_empty
         
         self.setup_ui()
-        self.set_value(default_address)
+        if allow_empty:
+            self.clear_value()
+        else:
+            self.set_value(default_address)
 
     def setup_ui(self):
         """初始化设置"""
@@ -42,6 +47,7 @@ class HexAddressInput(QLineEdit):
         """设置地址值（整数）"""
         value = max(0, min(value, self.max_address))
         self._current_value = value
+        self._has_value = True
         # 显示时带 0x 前缀
         self.setText(f"0x{value:04X}")
         self.valueChanged.emit(value)
@@ -49,6 +55,15 @@ class HexAddressInput(QLineEdit):
     def get_value(self) -> int:
         """获取当前地址的整数值"""
         return self._current_value
+
+    def has_value(self) -> bool:
+        """判断当前是否已有有效输入值。"""
+        return self._has_value
+
+    def clear_value(self):
+        """清空输入内容。"""
+        self._has_value = False
+        self.clear()
 
     def text(self) -> str:
         """重写 text()，返回带 0x 的字符串"""
@@ -99,7 +114,10 @@ class HexAddressInput(QLineEdit):
                 value = int(text, 16)
                 self.set_value(value)
             else:
-                self.set_value(0)
+                if self.allow_empty:
+                    self.clear_value()
+                else:
+                    self.set_value(0)
         except:
             self.set_value(self._current_value)
         super().focusOutEvent(event)

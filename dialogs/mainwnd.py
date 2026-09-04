@@ -103,6 +103,7 @@ class MainWindow(QMainWindow):
         
         self.confirm_btn = QPushButton("Open Serial Port")
         self.confirm_btn.clicked.connect(self.confirm_selection)
+        self.slave_id_spinbox.valueChanged.connect(self.sync_client_slave_id)
         
         h_layout = QHBoxLayout()
         h_layout.addWidget(title)
@@ -154,9 +155,14 @@ class MainWindow(QMainWindow):
         self.new_slave_id_input.setRange(1, 255)
         self.new_slave_id_input.setValue(2)
         self.new_slave_id_input.setFixedWidth(65)
+
+        slave_id_reg_title = QLabel("ID Register:")
+        self.slave_id_reg_input = HexAddressInput(allow_empty=True)
+        self.slave_id_reg_input.setPlaceholderText("required")
+        self.slave_id_reg_input.setToolTip("寄存器地址必填，例如 0064 / 07D0")
         
-        self.change_id_btn = QPushButton("Change Slave Id")
-        self.change_id_btn.setStyleSheet("""
+        self.broadcast_change_id_btn = QPushButton("Boardcast Slave Id")
+        self.broadcast_change_id_btn.setStyleSheet("""
             QPushButton {
                 background-color: #ff9900; 
                 color: white; 
@@ -166,7 +172,20 @@ class MainWindow(QMainWindow):
                 background-color: #e68a00;
             }
         """)
-        self.change_id_btn.clicked.connect(self.change_device_slave_id)
+        self.broadcast_change_id_btn.clicked.connect(self.change_device_slave_id_broadcast)
+
+        self.change_id_btn = QPushButton("Change Slave Id")
+        self.change_id_btn.setStyleSheet("""
+            QPushButton {
+                background-color: #28a745;
+                color: white;
+                font-weight: bold;
+            }
+            QPushButton:hover {
+                background-color: #218838;
+            }
+        """)
+        self.change_id_btn.clicked.connect(self.change_current_slave_id)
         
         h_layout = QHBoxLayout()
         h_layout.addWidget(addr_title)
@@ -182,6 +201,9 @@ class MainWindow(QMainWindow):
         h_layout.addSpacing(15)  # 在读取和修改之间加个小间距，防止误触
         h_layout.addWidget(new_id_title)
         h_layout.addWidget(self.new_slave_id_input)
+        h_layout.addWidget(slave_id_reg_title)
+        h_layout.addWidget(self.slave_id_reg_input)
+        h_layout.addWidget(self.broadcast_change_id_btn)
         h_layout.addWidget(self.change_id_btn)
         
         h_layout.addStretch(1)
@@ -815,6 +837,27 @@ class MainWindow(QMainWindow):
                 self.client = None
 
         self.confirm_btn.setText("Open Serial Port")
+
+    def sync_client_slave_id(self, slave_id=None):
+        """同步界面当前 Slave ID 到底层 client。"""
+        if slave_id is None:
+            slave_id = self.slave_id_spinbox.get_slave_id()
+
+        if self.client:
+            self.client.slave_id = int(slave_id)
+
+    def get_slave_id_register_address(self):
+        """获取地址寄存器；未填写时弹窗提示。"""
+        if not self.slave_id_reg_input.has_value():
+            QMessageBox.warning(
+                self,
+                "Warning",
+                "Please fill in the Slave ID register address first!"
+            )
+            self.slave_id_reg_input.setFocus()
+            return None
+
+        return self.slave_id_reg_input.get_value()
         
     def read_registers(self):
         if not self.client or not self.client.connected:
@@ -885,12 +928,16 @@ class MainWindow(QMainWindow):
             self.status_message_label.setText(f"Exception: {e}")
             QMessageBox.critical(self, "Error", f"Read failed:\n{str(e)}")
     
-    def change_device_slave_id(self):
+    def change_device_slave_id_broadcast(self):
         """
         槽函数：响应界面按钮，调用底层广播修改 ID
         """
         if not self.client or not self.client.connected:
             QMessageBox.warning(self, "Warning", "Please open the serial port first!")
+            return
+
+        slave_id_register = self.get_slave_id_register_address()
+        if slave_id_register is None:
             return
 
         target_new_id = self.new_slave_id_input.value()
@@ -910,7 +957,7 @@ class MainWindow(QMainWindow):
         self.status_message_label.setText(f"正在广播写入新地址 {target_new_id} ...")
 
         # 🌟 核心优雅调用：一行代码搞定底层通信
-        success = self.client.write_slave_id_broadcast(target_new_id)
+        success = self.client.write_slave_id_broadcast(slave_id_register, target_new_id)
 
         if success:
             self.status_message_label.setText(f"✅ 广播修改指令发送完毕！新地址：{target_new_id}")
@@ -927,6 +974,56 @@ class MainWindow(QMainWindow):
         else:
             self.status_message_label.setText("❌ 广播修改失败")
             QMessageBox.critical(self, "Error", "广播修改指令下发异常，请查看控制台日志。")
+
+    def change_current_slave_id(self):
+        """按当前 Slave ID 定向修改单个设备地址。"""
+        if not self.client or not self.client.connected:
+            QMessageBox.warning(self, "Warning", "Please open the serial port first!")
+            return
+
+        slave_id_register = self.get_slave_id_register_address()
+        if slave_id_register is None:
+            return
+
+        current_slave_id = self.slave_id_spinbox.get_slave_id()
+        target_new_id = self.new_slave_id_input.value()
+
+        if current_slave_id == target_new_id:
+            QMessageBox.information(self, "Info", "Current Slave ID and new Slave ID are the same.")
+            return
+
+        confirm_msg = (
+            f"即将把当前设备地址从 {current_slave_id} 修改为 {target_new_id}。\n\n"
+            f"此操作只会向当前 Slave ID = {current_slave_id} 的设备发送改址命令。"
+        )
+        reply = QMessageBox.question(
+            self, "Change Slave ID Confirm", confirm_msg,
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No
+        )
+        if reply == QMessageBox.No:
+            return
+
+        self.sync_client_slave_id(current_slave_id)
+        self.status_message_label.setText(
+            f"正在将当前设备地址从 {current_slave_id} 修改为 {target_new_id} ..."
+        )
+
+        success = self.client.write_slave_id(current_slave_id, slave_id_register, target_new_id)
+
+        if success:
+            self.status_message_label.setText(
+                f"✅ 当前设备地址修改成功：{current_slave_id} -> {target_new_id}"
+            )
+            self.slave_id_spinbox.setValue(target_new_id)
+            QMessageBox.information(
+                self, "Change Success",
+                f"设备地址修改成功！\n\n"
+                f"原 Slave ID: {current_slave_id}\n"
+                f"新 Slave ID: {target_new_id}"
+            )
+        else:
+            self.status_message_label.setText("❌ 当前设备地址修改失败")
+            QMessageBox.critical(self, "Error", "定向修改设备地址失败，请查看控制台日志。")
 
     def update_endian_enabled(self):
         """当 Count >= 2 时启用 Endian ComboBox，否则禁用"""
