@@ -79,6 +79,70 @@ class MainWindow(QMainWindow):
         self.create_status_bar()
         self.create_mqtt_panel()
         self.create_log_panel()
+
+    def _get_button_palette(self, variant: str) -> dict:
+        palettes = {
+            "primary": {"bg": "#2563eb", "hover": "#1d4ed8", "pressed": "#1e40af", "border": "#1d4ed8", "text": "#ffffff"},
+            "success": {"bg": "#16a34a", "hover": "#15803d", "pressed": "#166534", "border": "#15803d", "text": "#ffffff"},
+            "danger": {"bg": "#dc2626", "hover": "#b91c1c", "pressed": "#991b1b", "border": "#b91c1c", "text": "#ffffff"},
+            "warning": {"bg": "#f59e0b", "hover": "#d97706", "pressed": "#b45309", "border": "#d97706", "text": "#ffffff"},
+            "info": {"bg": "#0891b2", "hover": "#0e7490", "pressed": "#155e75", "border": "#0e7490", "text": "#ffffff"},
+            "secondary": {"bg": "#ffffff", "hover": "#f8fafc", "pressed": "#e2e8f0", "border": "#cbd5e1", "text": "#334155"},
+            "accent": {"bg": "#7c3aed", "hover": "#6d28d9", "pressed": "#5b21b6", "border": "#6d28d9", "text": "#ffffff"},
+        }
+        return palettes.get(variant, palettes["primary"])
+
+    def _build_button_stylesheet(self, variant: str, radius: int = 12) -> str:
+        palette = self._get_button_palette(variant)
+        return f"""
+            QPushButton {{
+                background-color: {palette['bg']};
+                color: {palette['text']};
+                border: 1px solid {palette['border']};
+                border-radius: {radius}px;
+                font-weight: 600;
+                padding: 7px 14px;
+            }}
+            QPushButton:hover {{
+                background-color: {palette['hover']};
+            }}
+            QPushButton:pressed {{
+                background-color: {palette['pressed']};
+            }}
+            QPushButton:disabled {{
+                background-color: #e5e7eb;
+                color: #94a3b8;
+                border: 1px solid #d1d5db;
+            }}
+        """
+
+    def style_button(self, button: QPushButton, variant: str = "primary", min_width: int | None = None, height: int = 34):
+        button.setStyleSheet(self._build_button_stylesheet(variant))
+        button.setMinimumHeight(height)
+        button.setCursor(Qt.PointingHandCursor)
+        if min_width is not None:
+            button.setMinimumWidth(min_width)
+
+    def style_text_button(self, button: QPushButton):
+        button.setCursor(Qt.PointingHandCursor)
+        button.setStyleSheet("""
+            QPushButton {
+                font-weight: bold;
+                font-size: 24px;
+                color: #0066cc;
+                text-align: left;
+                padding: 6px 10px;
+                border: 1px solid #dbeafe;
+                border-radius: 12px;
+                background-color: #f8fbff;
+            }
+            QPushButton:hover {
+                background-color: #eff6ff;
+            }
+            QPushButton:pressed {
+                background-color: #dbeafe;
+            }
+        """)
         
     def create_serial_panel(self):
         title = QLabel("Select a serial")
@@ -102,9 +166,11 @@ class MainWindow(QMainWindow):
         
         self.refresh_btn = QPushButton("Refresh serial ports")
         self.refresh_btn.clicked.connect(self.refresh_port)
+        self.style_button(self.refresh_btn, "secondary", min_width=140, height=36)
         
         self.confirm_btn = QPushButton("Open Serial Port")
         self.confirm_btn.clicked.connect(self.confirm_selection)
+        self.style_button(self.confirm_btn, "success", min_width=140, height=36)
         self.slave_id_spinbox.valueChanged.connect(self.sync_client_slave_id)
         
         h_layout = QHBoxLayout()
@@ -143,11 +209,12 @@ class MainWindow(QMainWindow):
         self.convert_combo: ConverterComboBox = ConverterComboBox()
         
         self.read_id_btn: QPushButton = QPushButton("Read Device Slave ID")
-        self.read_id_btn.setStyleSheet("background-color: #0066cc; color: white; font-weight: bold;")
         self.read_id_btn.clicked.connect(self.read_slave_id)
+        self.style_button(self.read_id_btn, "info", min_width=150, height=36)
         
         dara_read_btn: QPushButton = QPushButton("Read Registers")
         dara_read_btn.clicked.connect(self.read_registers)  # 连接读取寄存器的槽函数
+        self.style_button(dara_read_btn, "primary", min_width=130, height=36)
         
         self.update_endian_enabled()
         self.reg_count_input.valueChanged.connect(self.update_endian_enabled)
@@ -164,30 +231,12 @@ class MainWindow(QMainWindow):
         self.slave_id_reg_input.setToolTip("寄存器地址必填，例如 0064 / 07D0")
         
         self.broadcast_change_id_btn = QPushButton("Boardcast Slave Id")
-        self.broadcast_change_id_btn.setStyleSheet("""
-            QPushButton {
-                background-color: #ff9900; 
-                color: white; 
-                font-weight: bold;
-            }
-            QPushButton:hover {
-                background-color: #e68a00;
-            }
-        """)
         self.broadcast_change_id_btn.clicked.connect(self.change_device_slave_id_broadcast)
+        self.style_button(self.broadcast_change_id_btn, "warning", min_width=145, height=36)
 
         self.change_id_btn = QPushButton("Change Slave Id")
-        self.change_id_btn.setStyleSheet("""
-            QPushButton {
-                background-color: #28a745;
-                color: white;
-                font-weight: bold;
-            }
-            QPushButton:hover {
-                background-color: #218838;
-            }
-        """)
         self.change_id_btn.clicked.connect(self.change_current_slave_id)
+        self.style_button(self.change_id_btn, "success", min_width=135, height=36)
         
         h_layout = QHBoxLayout()
         h_layout.addWidget(addr_title)
@@ -288,8 +337,13 @@ class MainWindow(QMainWindow):
         self.relay_flash_btn.clicked.connect(self.relay_flash)
         self.relay_read_btn.clicked.connect(self.read_coils_status)
 
+        self.style_button(self.relay_on_btn, "success", min_width=88, height=36)
+        self.style_button(self.relay_off_btn, "danger", min_width=88, height=36)
+        self.style_button(self.relay_toggle_btn, "accent", min_width=96, height=36)
+        self.style_button(self.relay_flash_btn, "warning", min_width=96, height=36)
+        self.style_button(self.relay_read_btn, "info", min_width=110, height=36)
+
         for btn in [self.relay_on_btn, self.relay_off_btn, self.relay_toggle_btn, self.relay_read_btn]:
-            btn.setFixedWidth(90)
             control_layout.addWidget(btn)
         
         # Flash 延时输入框
@@ -306,6 +360,7 @@ class MainWindow(QMainWindow):
 
         # 读取数量
         read_label = QLabel("Read Coil Number:")
+        read_label.setStyleSheet("font-weight: bold; color: #334155; padding-left: 6px;")
         # read_label.setFixedWidth(70)
         self.coil_count_spin = QSpinBox()
         self.coil_count_spin.setRange(1, 16)
@@ -314,6 +369,7 @@ class MainWindow(QMainWindow):
 
         self.read_coils_btn = QPushButton("Read All Coils")
         self.read_coils_btn.clicked.connect(self.read_coils_status)
+        self.style_button(self.read_coils_btn, "primary", min_width=130, height=36)
 
         control_layout.addWidget(read_label)
         control_layout.addWidget(self.coil_count_spin)
@@ -521,6 +577,7 @@ class MainWindow(QMainWindow):
         auth_layout.addWidget(QLabel("CA:"))
         self.mqtt_ca_btn = QPushButton("Browse CA File")
         self.mqtt_ca_btn.clicked.connect(self.browse_ca_file)
+        self.style_button(self.mqtt_ca_btn, "secondary", min_width=120, height=34)
         self.ca_status_label = QLabel("未加载 CA")
         self.ca_status_label.setStyleSheet("color: gray;")
         auth_layout.addWidget(self.mqtt_ca_btn)
@@ -550,6 +607,10 @@ class MainWindow(QMainWindow):
         self.pause_mqtt_publish_btn.clicked.connect(self.toggle_mqtt_publish)
         self.mannal_publish_btn = QPushButton("Manual Publish")
         self.mannal_publish_btn.clicked.connect(self.manual_publish)
+        self.style_button(self.mqtt_connect_btn, "success", min_width=130, height=36)
+        self.style_button(self.mqtt_disconnect_btn, "danger", min_width=140, height=36)
+        self.style_button(self.pause_mqtt_publish_btn, "warning", min_width=150, height=36)
+        self.style_button(self.mannal_publish_btn, "primary", min_width=130, height=36)
         self.mqtt_disconnect_btn.setEnabled(False)
 
         self.mqtt_controls = [
@@ -595,17 +656,7 @@ class MainWindow(QMainWindow):
         # 折叠/展开按钮
         self.log_visible = True
         self.log_toggle_btn = QPushButton("▼ Modbus Communication Log")
-        self.log_toggle_btn.setStyleSheet("""
-            QPushButton {
-                font-weight: bold;
-                font-size: 24px;
-                color: #0066cc;
-                text-align: left;
-                padding: 5px;
-                border: none;
-                background-color: transparent;
-            }
-        """)
+        self.style_text_button(self.log_toggle_btn)
         self.log_toggle_btn.clicked.connect(self.toggle_log_panel)
         layout.addWidget(self.log_toggle_btn)
 
@@ -628,6 +679,7 @@ class MainWindow(QMainWindow):
         # 清除日志按钮
         self.clear_log_btn = QPushButton("Clear Log")
         self.clear_log_btn.clicked.connect(self.clear_log)
+        self.style_button(self.clear_log_btn, "secondary", min_width=110, height=34)
         layout.addWidget(self.clear_log_btn)
 
         self.main_layout.addWidget(group)
