@@ -227,15 +227,48 @@ class ModbusRTUClient:
                             pdu_bytes.append((packet.address >> 8) & 0xFF)
                             pdu_bytes.append(packet.address & 0xFF)
                             
-                        if hasattr(packet, 'value'): # 针对写单线圈/单寄存器 05, 06
+                        if func_code == 0x10:
+                            register_values = getattr(packet, "registers", None)
+
+                            if register_values is None:
+                                register_values = getattr(packet, "values", None)
+
+                            if not register_values:
+                                logger.warning(
+                                    f"Unable to rebuild FC16 TX log: "
+                                    f"packet={type(packet).__name__}, "
+                                    f"attributes={vars(packet)}"
+                                )
+                            else:
+                                register_values = [
+                                    int(value) & 0xFFFF
+                                    for value in register_values
+                                ]
+
+                                register_count = len(register_values)
+                                byte_count = register_count * 2
+
+                                # Number of registers
+                                pdu_bytes.append((register_count >> 8) & 0xFF)
+                                pdu_bytes.append(register_count & 0xFF)
+
+                                # Number of following data bytes
+                                pdu_bytes.append(byte_count & 0xFF)
+
+                                # Register values, high byte first
+                                for value in register_values:
+                                    pdu_bytes.append((value >> 8) & 0xFF)
+                                    pdu_bytes.append(value & 0xFF)
+
+                        elif hasattr(packet, "value"):
+                            # FC05 / FC06
                             pdu_bytes.append((packet.value >> 8) & 0xFF)
                             pdu_bytes.append(packet.value & 0xFF)
-                        elif hasattr(packet, 'count'): # 针对读寄存器/线圈 01, 03
+
+                        elif hasattr(packet, "count"):
+                            # FC01 / FC03 and other read requests
                             pdu_bytes.append((packet.count >> 8) & 0xFF)
                             pdu_bytes.append(packet.count & 0xFF)
-                        elif hasattr(packet, 'values') and packet.values: # 针对写多个 15, 16
-                            # 简单处理，如果复杂的干脆不画，这里基本覆盖你的常用功能
-                            pass
 
                         if len(pdu_bytes) >= 6:
                             # 动态计算出最真实、绝对属于这条 TX 的物理 CRC 校验码
@@ -599,6 +632,81 @@ class ModbusRTUClient:
         except Exception as e:
             logger.error(f"write_single_register error: {e}")
             return False
+        finally:
+            self.slave_id = original_slave_id
+
+    def write_multiple_holding_registers(
+        self,
+        address: int,
+        values: list[int],
+        slave_id: Optional[int] = None,
+    ) -> bool:
+        """
+        Write multiple consecutive holding registers using Modbus FC16 (0x10).
+        """
+
+        if not values:
+            logger.warning("No register values provided")
+            return False
+
+        if not self.connected:
+            if not self.connect():
+                logger.warning(
+                    f"Serial port is not connected; cannot write multiple registers "
+                    f"to slave {slave_id if slave_id is not None else self.slave_id}"
+                )
+                return False
+
+        original_slave_id = self.slave_id
+
+        if slave_id is not None:
+            self.slave_id = slave_id
+
+        try:
+            # Each Modbus holding register contains one unsigned 16-bit value.
+            safe_values = [int(value) & 0xFFFF for value in values]
+
+            print(
+                "FC16 DEBUG:",
+                f"slave_id={self.slave_id}",
+                f"address={address}",
+                f"values={safe_values}",
+            )
+
+            response = self.client.write_registers(
+                address=address,
+                values=safe_values,
+                device_id=self.slave_id,
+            )
+
+            if response.isError():
+                logger.error(
+                    f"Write multiple registers failed: "
+                    f"slave_id={self.slave_id}, "
+                    f"address={address}, "
+                    f"values={safe_values}, "
+                    f"response={response}"
+                )
+                return False
+
+            logger.info(
+                f"Write multiple registers succeeded: "
+                f"slave_id={self.slave_id}, "
+                f"address={address}, "
+                f"values={safe_values}"
+            )
+            return True
+
+        except Exception as e:
+            logger.error(
+                f"write_multiple_holding_registers error: "
+                f"slave_id={self.slave_id}, "
+                f"address={address}, "
+                f"values={values}, "
+                f"error={e}"
+            )
+            return False
+
         finally:
             self.slave_id = original_slave_id
         

@@ -9,6 +9,7 @@ import serial.tools.list_ports
 from widgets.combobox import BaudrateComboBox, ConverterComboBox, DataBitsComboBox, ParityComboBox, StopBitsComboBox
 from widgets.actuator_status_widget import ActuatorStatusWidget
 from widgets.analog_actuator_widget import AnalogActuatorWidget
+from widgets.act_rs_v5_control_widget import ActRsV5ControlWidget
 from common.const import WITHOUT_SERIAL, CONFIG_FILE
 from common.utils.modbus_logger import modbus_notifier
 from widgets.lineedit import HexAddressInput
@@ -71,6 +72,7 @@ class MainWindow(QMainWindow):
         self.main_layout = QVBoxLayout(self.main_widget)
         self.create_serial_panel()
         self.create_input_panel()
+        self.create_act_rs_v5_manual_panel()
         self.create_output_panel()
         self.create_relay_panel()
         self.create_realtime_data_panel()
@@ -209,6 +211,22 @@ class MainWindow(QMainWindow):
         h_layout.addStretch(1)
         self.main_layout.addLayout(h_layout)
     
+    def create_act_rs_v5_manual_panel(self):
+        """Create the fixed ACT-RS-V5 manual diagnostic panel."""
+        self.act_rs_v5_manual_widget = ActRsV5ControlWidget(
+            default_slave_id=1,
+        )
+        self.act_rs_v5_manual_widget.command_requested.connect(
+            self.on_act_rs_v5_command_requested
+        )
+        self.act_rs_v5_manual_widget.status_requested.connect(
+            self.on_act_rs_v5_status_requested
+        )
+        self.act_rs_v5_manual_widget.detect_requested.connect(
+            self.on_act_rs_v5_detect_requested
+        )
+        self.main_layout.addWidget(self.act_rs_v5_manual_widget)
+
     def create_output_panel(self):
         
         self.result_label = QLabel("Register read results:")
@@ -441,65 +459,66 @@ class MainWindow(QMainWindow):
         group = QFrame()
         self.mqtt_group = group
         group.setFrameShape(QFrame.StyledPanel)
-        layout = QVBoxLayout(group)
+        group.setSizePolicy(
+            QtWidgets.QSizePolicy.Preferred,
+            QtWidgets.QSizePolicy.Fixed,
+        )
 
+        layout = QVBoxLayout(group)
+        layout.setContentsMargins(8, 5, 8, 6)
+        layout.setSpacing(4)
         self.mqtt_layout = layout
-        btn_layout = QHBoxLayout()
-        self.mqtt_btn_layout = btn_layout
+
+        # Row 1: title + broker + port + tenant
+        connection_layout = QHBoxLayout()
+        connection_layout.setSpacing(6)
 
         title = QLabel("MQTT Broker Configuration")
         title.setStyleSheet("font-weight: bold; font-size: 14px;")
+        connection_layout.addWidget(title)
+        connection_layout.addSpacing(10)
 
-        # Broker 地址
-        broker_layout = QHBoxLayout()
-        broker_layout.addWidget(QLabel("Broker:"))
+        connection_layout.addWidget(QLabel("Broker:"))
         self.mqtt_broker_input = QLineEdit("broker.emqx.io")
-        self.mqtt_broker_input.setMinimumWidth(250)
-        broker_layout.addWidget(self.mqtt_broker_input)
+        self.mqtt_broker_input.setMinimumWidth(230)
+        connection_layout.addWidget(self.mqtt_broker_input, 1)
 
-        # Port + Tenant ID + Freq
-        config_layout = QHBoxLayout()
-        
-        # Port
-        config_layout.addWidget(QLabel("Port:"))
+        connection_layout.addWidget(QLabel("Port:"))
         self.mqtt_port_input = QSpinBox()
         self.mqtt_port_input.setRange(1, 65535)
         self.mqtt_port_input.setValue(8883)
-        config_layout.addWidget(self.mqtt_port_input)
+        connection_layout.addWidget(self.mqtt_port_input)
 
-        # Tenant ID
-        config_layout.addSpacing(20)
-        config_layout.addWidget(QLabel("Tenant ID:"))
+        connection_layout.addWidget(QLabel("Tenant ID:"))
         self.mqtt_tenant_id_input = QLineEdit()
         self.mqtt_tenant_id_input.setPlaceholderText("Input Tenant ID")
         self.mqtt_tenant_id_input.setMinimumWidth(150)
-        config_layout.addWidget(self.mqtt_tenant_id_input)
+        connection_layout.addWidget(self.mqtt_tenant_id_input, 1)
+        layout.addLayout(connection_layout)
 
-        # 读取频率
-        config_layout.addSpacing(30)
-        config_layout.addWidget(QLabel("Read Freq (sec):"))
+        # Row 2: scan frequencies + authentication
+        auth_layout = QHBoxLayout()
+        auth_layout.setSpacing(6)
+
+        auth_layout.addWidget(QLabel("Read Freq (sec):"))
         self.freq_input = QSpinBox()
-        self.freq_input.setRange(1, 3600)        # 1秒 ~ 1小时
+        self.freq_input.setRange(1, 3600)
         self.freq_input.setValue(300)
         self.freq_input.setSingleStep(10)
-        self.freq_input.valueChanged.connect(self.on_freq_changed)   # 实时响应修改
-        config_layout.addWidget(self.freq_input)
-        
-        # 新增：Actuator Frequency
-        config_layout.addSpacing(20)
-        config_layout.addWidget(QLabel("Actuator Freq (sec):"))
+        self.freq_input.valueChanged.connect(self.on_freq_changed)
+        auth_layout.addWidget(self.freq_input)
+
+        auth_layout.addWidget(QLabel("Actuator Freq (sec):"))
         self.actuator_freq_input = QSpinBox()
         self.actuator_freq_input.setRange(1, 3600)
         self.actuator_freq_input.setValue(300)
         self.actuator_freq_input.setSingleStep(10)
-        self.actuator_freq_input.valueChanged.connect(self.on_actuator_freq_changed)
-        config_layout.addWidget(self.actuator_freq_input)
+        self.actuator_freq_input.valueChanged.connect(
+            self.on_actuator_freq_changed
+        )
+        auth_layout.addWidget(self.actuator_freq_input)
 
-        # CA + Username + Password 放在同一行
-        auth_layout = QHBoxLayout()
-        
-        # CA Certificate
-        auth_layout.addWidget(QLabel("CA Certificate:"))
+        auth_layout.addWidget(QLabel("CA:"))
         self.mqtt_ca_btn = QPushButton("Browse CA File")
         self.mqtt_ca_btn.clicked.connect(self.browse_ca_file)
         self.ca_status_label = QLabel("未加载 CA")
@@ -507,22 +526,22 @@ class MainWindow(QMainWindow):
         auth_layout.addWidget(self.mqtt_ca_btn)
         auth_layout.addWidget(self.ca_status_label)
 
-        # Username
-        auth_layout.addSpacing(30)                    # 增加一些间距
         auth_layout.addWidget(QLabel("Username:"))
         self.mqtt_username_input = QLineEdit()
-        self.mqtt_username_input.setMinimumWidth(120)
-        auth_layout.addWidget(self.mqtt_username_input)
+        self.mqtt_username_input.setMinimumWidth(110)
+        auth_layout.addWidget(self.mqtt_username_input, 1)
 
-        # Password
         auth_layout.addWidget(QLabel("Password:"))
         self.mqtt_password_input = QLineEdit()
-        self.mqtt_password_input.setEchoMode(QLineEdit.Password)   # 密码隐藏
-        self.mqtt_password_input.setMinimumWidth(120)
-        auth_layout.addWidget(self.mqtt_password_input)
+        self.mqtt_password_input.setEchoMode(QLineEdit.Password)
+        self.mqtt_password_input.setMinimumWidth(110)
+        auth_layout.addWidget(self.mqtt_password_input, 1)
+        layout.addLayout(auth_layout)
 
-        # 连接按钮
+        # Row 3: MQTT actions
         btn_layout = QHBoxLayout()
+        self.mqtt_btn_layout = btn_layout
+
         self.mqtt_connect_btn = QPushButton("Connect MQTT")
         self.mqtt_connect_btn.clicked.connect(self.connect_mqtt)
         self.mqtt_disconnect_btn = QPushButton("Disconnect MQTT")
@@ -547,21 +566,16 @@ class MainWindow(QMainWindow):
             self.pause_mqtt_publish_btn,
             self.mannal_publish_btn,
         ]
-        
+
         btn_layout.addWidget(self.mqtt_connect_btn)
         btn_layout.addWidget(self.mqtt_disconnect_btn)
         btn_layout.addWidget(self.pause_mqtt_publish_btn)
         btn_layout.addWidget(self.mannal_publish_btn)
-        
-        layout.addWidget(title)
-        layout.addLayout(broker_layout)
-        layout.addLayout(config_layout) 
-        layout.addLayout(auth_layout)
+        btn_layout.addStretch(1)
         layout.addLayout(btn_layout)
 
-        self.main_layout.addWidget(group, stretch=2)
-        
-        self.mqtt.device_sn_generated.connect(self.on_device_sn_generated) 
+        self.main_layout.addWidget(group)
+        self.mqtt.device_sn_generated.connect(self.on_device_sn_generated)
 
     def create_log_panel(self):
         """新增 Modbus 通信日志面板"""
@@ -797,22 +811,18 @@ class MainWindow(QMainWindow):
                     f"串口 {self.selected_port} 已打开"
                 )
 
+                # The worker belongs to the serial connection, not MQTT.
+                # This keeps the ACT-RS-V5 manual panel usable offline.
+                self.start_modbus_scan_worker()
+
                 if self.is_mqtt_connected:
-                    self.start_modbus_scan_worker()
-
-                    self.scan_config_updated.emit({
-                        "cfg": self.current_cfg,
-                        "freq": self.freq_seconds,
-                        "actuator_cfg": self.actuator_cfg,
-                        "actuator_freq": self.actuator_freq,
-                    })
-
+                    self.emit_scan_config_to_worker()
                     self.status_message_label.setText(
                         f"串口 {self.selected_port} 已打开，Modbus scan started"
                     )
                 else:
                     self.status_message_label.setText(
-                        f"串口 {self.selected_port} 已打开，waiting for MQTT connection"
+                        f"串口 {self.selected_port} 已打开，manual control ready"
                     )
                 
                 # 如果已经有配置，则启动定时读取
@@ -1279,6 +1289,7 @@ class MainWindow(QMainWindow):
 
         if self.client and self.client.connected:
             self.start_modbus_scan_worker()
+            self.emit_scan_config_to_worker()
             self.status_message_label.setText(
                 "MQTT connected, Modbus periodic scan started"
             )
@@ -1289,7 +1300,16 @@ class MainWindow(QMainWindow):
 
     def on_mqtt_disconnected(self):
         self.is_mqtt_connected = False
-        self.stop_modbus_scan_worker()
+
+        # Stop only cfg-driven periodic scans. Keep the worker alive so
+        # manual ACT-RS-V5 operations remain available over the open serial.
+        if hasattr(self, "scan_worker") and self.scan_worker:
+            self.scan_config_updated.emit({
+                "cfg": [],
+                "freq": self.freq_seconds,
+                "actuator_cfg": [],
+                "actuator_freq": self.actuator_freq,
+            })
 
         self.read_timer.stop()
         self.actuator_read_timer.stop()
@@ -1478,6 +1498,109 @@ class MainWindow(QMainWindow):
 
         if hasattr(self, "scan_worker") and self.scan_worker:
             self.emit_scan_config_to_worker()
+
+    def on_act_rs_v5_command_requested(self, command: dict):
+        """Send an ACT-RS-V5 FC16 command through the Modbus worker."""
+
+        if not self.client or not self.client.connected:
+            QMessageBox.warning(
+                self,
+                "Warning",
+                "Please open the serial port first.",
+            )
+            return
+
+        if not hasattr(self, "scan_worker") or not self.scan_worker:
+            QMessageBox.warning(
+                self,
+                "Warning",
+                "Modbus scan worker is not running.",
+            )
+            return
+
+        worker_action = {
+            "control_mode": "ACT_RS_V5",
+            "device_id": (
+                f"act-rs-v5-slave-{command['slave_id']}"
+            ),
+            "slave_id": command["slave_id"],
+            "actuator_kind": command["actuator_kind"],
+            "channel": command["channel"],
+            "command": command["command"],
+            "runtime": command["runtime"],
+        }
+
+        self.status_message_label.setText(
+            f"Sending ACT-RS-V5 command: "
+            f"slave={command['slave_id']}, "
+            f"type={command['actuator_kind']}, "
+            f"channel={command['channel']}, "
+            f"command={command['command']}, "
+            f"OPID=automatic, "
+            f"address={command['start_address']}, "
+            f"values=[{command['command_code']}, AUTO, "
+            f"{command['runtime_low']}, "
+            f"{command['runtime_high']}]"
+        )
+
+        self.scan_action_requested.emit(worker_action)
+
+    def on_act_rs_v5_status_requested(self, request: dict):
+        """Read four ACT-RS-V5 status registers through the worker."""
+        if not self._check_client_ready():
+            return
+
+        if not hasattr(self, "scan_worker") or not self.scan_worker:
+            QMessageBox.warning(
+                self,
+                "Warning",
+                "Modbus worker is not running.",
+            )
+            return
+
+        worker_action = {
+            "control_mode": "ACT_RS_V5_STATUS",
+            "device_id": (
+                f"act-rs-v5-slave-{request['slave_id']}"
+            ),
+            "slave_id": request["slave_id"],
+            "actuator_kind": request["actuator_kind"],
+            "channel": request["channel"],
+        }
+
+        self.status_message_label.setText(
+            f"Reading ACT-RS-V5 status: slave={request['slave_id']}, "
+            f"type={request['actuator_kind']}, "
+            f"channel={request['channel']}, "
+            f"address={request['status_address']}"
+        )
+        self.scan_action_requested.emit(worker_action)
+
+    def on_act_rs_v5_detect_requested(self, request: dict):
+        """Read ACT-RS-V5 connected-device registers 101-140."""
+        if not self._check_client_ready():
+            return
+
+        if not hasattr(self, "scan_worker") or not self.scan_worker:
+            QMessageBox.warning(
+                self,
+                "Warning",
+                "Modbus worker is not running.",
+            )
+            return
+
+        worker_action = {
+            "control_mode": "ACT_RS_V5_DETECT",
+            "device_id": (
+                f"act-rs-v5-slave-{request['slave_id']}"
+            ),
+            "slave_id": request["slave_id"],
+        }
+
+        self.status_message_label.setText(
+            f"Detecting ACT-RS-V5 channels on slave {request['slave_id']}"
+        )
+        self.scan_action_requested.emit(worker_action)
 
     def on_analog_value_change_requested(self, device_id: str, value: int):
         """Handle a local analog slider release."""
@@ -2138,9 +2261,6 @@ class MainWindow(QMainWindow):
         return True
     
     def start_modbus_scan_worker(self):
-        if not self.is_mqtt_connected:
-            return
-
         if not self.client or not self.client.connected:
             return
 
@@ -2172,13 +2292,6 @@ class MainWindow(QMainWindow):
         self.scan_worker.relay_command_finished.connect(self.on_relay_command_finished)
 
         self.scan_thread.start()
-
-        self.scan_config_updated.emit({
-            "cfg": self.current_cfg,
-            "freq": self.freq_seconds,
-            "actuator_cfg": self.actuator_cfg,
-            "actuator_freq": self.actuator_freq,
-        })
 
     def stop_modbus_scan_worker(self):
         if hasattr(self, "scan_worker") and self.scan_worker:
@@ -2253,6 +2366,14 @@ class MainWindow(QMainWindow):
         changed = result.get("changed", True)
         control_mode = result.get("control_mode", "BINARY")
 
+        if str(control_mode).upper().startswith("ACT_RS_V5"):
+            if hasattr(self, "act_rs_v5_manual_widget"):
+                self.act_rs_v5_manual_widget.show_worker_result(result)
+            self.status_message_label.setText(
+                result.get("message", "ACT-RS-V5 operation finished")
+            )
+            return
+
         payload_data = None
 
         if control_mode == "BINARY" and device_id and states is not None:
@@ -2320,14 +2441,26 @@ class MainWindow(QMainWindow):
         event.accept()
 
     def emit_scan_config_to_worker(self):
-        """把当前扫描配置同步给 ModbusScanWorker"""
-        if hasattr(self, "scan_worker") and self.scan_worker:
-            self.scan_config_updated.emit({
+        """Sync periodic cfg scans without affecting manual worker use."""
+        if not hasattr(self, "scan_worker") or not self.scan_worker:
+            return
+
+        if self.is_mqtt_connected:
+            cfg_data = {
                 "cfg": self.current_cfg,
                 "freq": self.freq_seconds,
                 "actuator_cfg": self.actuator_cfg,
                 "actuator_freq": self.actuator_freq,
-            })
+            }
+        else:
+            cfg_data = {
+                "cfg": [],
+                "freq": self.freq_seconds,
+                "actuator_cfg": [],
+                "actuator_freq": self.actuator_freq,
+            }
+
+        self.scan_config_updated.emit(cfg_data)
 
     def on_relay_command_finished(self, result: dict):
         channel = result.get("channel", 0)
